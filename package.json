@@ -1,0 +1,9 @@
+{
+  "name": "my-handover",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The Handover — Captain-to-captain handover application for M/V Barbaros Hayreddin Paşa",
+  "scripts": {
+    "build": "echo 'Static site — no build step required'"
+  }
+}
