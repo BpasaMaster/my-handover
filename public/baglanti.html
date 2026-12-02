@@ -1,1 +1,132 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Handover — Sunucu Bağlantısı</title>
+<style>
+  :root { --navy:#0b2a4a; --brass:#b08d57; --bg:#f4f6fb; --card:#fff; --txt:#1e293b; --muted:#475569; --ok:#15803d; --err:#b91c1c; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--txt); }
+  header { background:var(--navy); color:#fff; padding:16px 20px; border-bottom:3px solid var(--brass); }
+  header h1 { margin:0; font-size:18px; font-weight:600; }
+  header p { margin:2px 0 0; font-size:13px; color:#cbd5e1; }
+  main { max-width:640px; margin:24px auto; padding:0 16px; }
+  .card { background:var(--card); border:1px solid #dbe2ec; border-radius:10px; padding:20px; margin-bottom:16px; }
+  label { display:block; font-weight:600; font-size:13px; margin:14px 0 4px; }
+  label:first-child { margin-top:0; }
+  input { width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:6px; font:14px ui-monospace,Menlo,Consolas,monospace; }
+  input:focus { outline:2px solid var(--brass); outline-offset:1px; }
+  .hint { font-size:12px; color:var(--muted); margin-top:4px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; margin-top:18px; }
+  button { padding:10px 16px; border-radius:6px; border:1px solid var(--navy); background:var(--navy); color:#fff; font-weight:600; font-size:14px; cursor:pointer; }
+  button.sec { background:#fff; color:var(--navy); }
+  button.danger { background:#fff; color:var(--err); border-color:var(--err); }
+  button:disabled { opacity:.55; cursor:wait; }
+  #status { font-size:14px; white-space:pre-wrap; }
+  .ok { color:var(--ok); } .err { color:var(--err); }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-top:10px; }
+  td { padding:6px 8px; border-top:1px solid #e2e8f0; vertical-align:top; }
+  td:first-child { font-weight:600; width:38%; }
+  a { color:var(--navy); }
+</style>
+</head>
+<body>
+<header>
+  <h1>The Handover — Sunucu Bağlantısı</h1>
+  <p>Bu cihazı gemi hesabındaki Google Apps Script arka ucuna bağlar. Her cihazda bir kez yapılır.</p>
+</header>
+<main>
+  <div class="card">
+    <label for="url">Web App adresi (/exec)</label>
+    <input id="url" type="url" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" spellcheck="false">
+    <div class="hint">Apps Script › Deploy › Manage deployments › Web app URL</div>
 
+    <label for="key">API anahtarı</label>
+    <input id="key" type="password" placeholder="48 karakter" autocomplete="off" spellcheck="false">
+    <div class="hint">Apps Script › Project Settings › Script Properties › API_KEY</div>
+
+    <div class="row">
+      <button id="save">Kaydet ve Sına</button>
+      <button id="test" class="sec">Yalnız Sına</button>
+      <button id="clear" class="danger">Bağlantıyı Kaldır</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div id="status">Durum: kontrol edilmedi.</div>
+    <table id="checks" hidden></table>
+  </div>
+
+  <div class="card">
+    <a href="/">← Uygulamaya dön</a>
+    <div class="hint">Bağlantı kaydedildikten sonra uygulama sayfası yenilendiğinde sunucu modunda açılır. Bağlantı kaldırılırsa uygulama bu cihazda yerel modda çalışır.</div>
+  </div>
+</main>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var URL_KEY = 'hogas_url', API_KEY = 'hogas_key';
+  $('url').value = localStorage.getItem(URL_KEY) || '';
+  $('key').value = localStorage.getItem(API_KEY) || '';
+
+  function show(msg, cls) { var s = $('status'); s.textContent = msg; s.className = cls || ''; }
+  function busy(on) { ['save', 'test', 'clear'].forEach(function (id) { $(id).disabled = on; }); }
+
+  function validUrl(u) { return /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(u); }
+
+  function ping(url, key) {
+    return fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ key: key, fn: 'pingServer', args: [] }), redirect: 'follow', cache: 'no-store'
+    }).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+      .then(function (t) {
+        var j; try { j = JSON.parse(t); } catch (e) { throw new Error('Yanıt JSON değil. Web App erişimi "Anyone" olarak ayarlanmamış olabilir.'); }
+        if (j.status !== 'ok') throw new Error(j.message || 'Sunucu hatası');
+        return j.data;
+      });
+  }
+
+  function renderChecks(d) {
+    var t = $('checks'); t.innerHTML = ''; t.hidden = false;
+    var c = (d && d.checks) || {};
+    var rows = [
+      ['Spreadsheet', c.spreadsheet && (c.spreadsheet.ok ? c.spreadsheet.name : c.spreadsheet.error), c.spreadsheet && c.spreadsheet.ok],
+      ['Drive kök klasörü', c.driveRoot && (c.driveRoot.ok ? c.driveRoot.name : c.driveRoot.error), c.driveRoot && c.driveRoot.ok],
+      ['Etkin devir aralığı / kayıt', c.data && (c.data.ok ? ((c.data.period && (c.data.period.label || c.data.period.key)) || '—') + ' · ' + c.data.entryCount + ' kayıt' : c.data.error), c.data && c.data.ok],
+      ['Durum dosyası', c.stateFile && (c.stateFile.ok ? 'AppState.json' : c.stateFile.error), c.stateFile && c.stateFile.ok]
+    ];
+    rows.forEach(function (r) {
+      var tr = document.createElement('tr');
+      var a = document.createElement('td'); a.textContent = r[0];
+      var b = document.createElement('td'); b.textContent = (r[2] ? '✓ ' : '✗ ') + (r[1] == null ? 'yanıt yok' : r[1]); b.className = r[2] ? 'ok' : 'err';
+      tr.appendChild(a); tr.appendChild(b); t.appendChild(tr);
+    });
+  }
+
+  function run(save) {
+    var url = $('url').value.trim(), key = $('key').value.trim();
+    if (!validUrl(url)) { show('Adres biçimi hatalı. Beklenen: https://script.google.com/macros/s/<kimlik>/exec', 'err'); return; }
+    if (key.length < 20) { show('API anahtarı eksik veya çok kısa.', 'err'); return; }
+    busy(true); show('Sunucu sınanıyor…'); $('checks').hidden = true;
+    ping(url, key).then(function (d) {
+      renderChecks(d);
+      if (save) { localStorage.setItem(URL_KEY, url); localStorage.setItem(API_KEY, key); }
+      show((d && d.ok ? 'Bağlantı başarılı.' : 'Bağlantı kuruldu, ancak bazı kontroller başarısız (aşağıda).') + (save ? ' Bu cihaza kaydedildi.' : ' Kaydedilmedi.'), d && d.ok ? 'ok' : 'err');
+    }).catch(function (e) {
+      show('Bağlantı başarısız: ' + (e && e.message) + (save ? '\nAyarlar KAYDEDİLMEDİ.' : ''), 'err');
+    }).then(function () { busy(false); });
+  }
+
+  $('save').onclick = function () { run(true); };
+  $('test').onclick = function () { run(false); };
+  $('clear').onclick = function () {
+    if (!confirm('Bu cihazın sunucu bağlantısı kaldırılsın mı? Uygulama bu cihazda yerel modda çalışır. Sunucudaki veriler etkilenmez.')) return;
+    localStorage.removeItem(URL_KEY); localStorage.removeItem(API_KEY);
+    $('url').value = ''; $('key').value = ''; $('checks').hidden = true;
+    show('Bağlantı bu cihazdan kaldırıldı.');
+  };
+})();
+</script>
+</body>
+</html>
