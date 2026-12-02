@@ -1,27 +1,19 @@
 /* =============================================================================
- * THE HANDOVER — GAS API KÖPRÜSÜ (Vercel ön yüz → Google Apps Script arka uç)
+ * THE HANDOVER — GAS API KÖPRÜSÜ (sunucu-taraflı vekil üzerinden)
  * =============================================================================
- * Eski GAS Index.html içindeki HO-SYNC köprüsünün fetch sürümü.
- * window.HO_GAS nesnesi ve yöntem imzaları eskisiyle BİREBİR aynıdır; uygulama
- * kodunda (hasServer / pushMutation / syncFromServer) değişiklik gerekmez.
+ * Eski cihaz-başı yapılandırmanın yerine, köprü artık Vercel'in kendi sunucu
+ * fonksiyonunu (/api/gas) çağırır. API anahtarı ve GAS URL'si Vercel ortam
+ * değişkenlerinde tutulur; istemci bunları ne görür ne saklar. Cihaz başına
+ * kurulum gerekmez — my-handover.vercel.app adresini açan her tarayıcıda
+ * window.HO_GAS otomatik hazır olur.
  *
- * Etkinleşme koşulu: bu cihazda baglanti.html ile kaydedilmiş
- *   localStorage 'hogas_url'  (Web App /exec adresi)
- *   localStorage 'hogas_key'  (Script Properties > API_KEY)
- * İkisinden biri yoksa köprü kurulmaz → uygulama yerel/demo modda çalışır.
- * Bu iki anahtar 'ho_' önekli DEĞİLDİR: AppState.json'a asla gönderilmez.
- *
- * Yükleme: uygulama HTML'inin <head> bölümünde, uygulama betiklerinden ÖNCE:
- *   <script src="/ho-gas-bridge.js"></script>
+ * Uygulama kodunda hiçbir değişiklik gerekmez; window.HO_GAS metod imzaları
+ * eski sürümle birebir aynıdır.
  * ============================================================================= */
 (function () {
   'use strict';
-  var URL_KEY = 'hogas_url', API_KEY = 'hogas_key';
-  var url = '', key = '';
-  try { url = localStorage.getItem(URL_KEY) || ''; key = localStorage.getItem(API_KEY) || ''; } catch (e) { return; }
-  if (!url || !key) return;
 
-  /* Uzun süren uçlar: Apps Script tek çalıştırma sınırına yakın bekleme */
+  var ENDPOINT = '/api/gas';
   var LONG_FNS = { aiGenerate: 1, generateFinalReportUI: 1, refreshSelectedReportsUI: 1, startNewPeriodUI: 1, bulkAddEntriesUI: 1 };
   var TIMEOUT_SHORT = 90000, TIMEOUT_LONG = 360000;
 
@@ -29,21 +21,19 @@
     var args = Array.prototype.slice.call(arguments, 1);
     var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, LONG_FNS[fnName] ? TIMEOUT_LONG : TIMEOUT_SHORT) : null;
-    return fetch(url, {
+    return fetch(ENDPOINT, {
       method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ key: key, fn: fnName, args: args }),
-      redirect: 'follow',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fn: fnName, args: args }),
       cache: 'no-store',
       signal: ctrl ? ctrl.signal : undefined
     }).then(function (r) {
-      if (!r.ok) throw new Error('Sunucu HTTP ' + r.status);
-      return r.text();
-    }).then(function (txt) {
-      var res;
-      try { res = JSON.parse(txt); } catch (e) { throw new Error('Sunucu yanıtı okunamadı (JSON değil) — Web App erişimi "Anyone" mi?'); }
-      if (!res || res.status !== 'ok') throw new Error((res && res.message) || 'Sunucu hatası');
-      return res.data;
+      return r.text().then(function (txt) {
+        var res;
+        try { res = JSON.parse(txt); } catch (e) { throw new Error('Sunucu yanıtı okunamadı (JSON değil)'); }
+        if (!res || res.status !== 'ok') throw new Error((res && res.message) || 'Sunucu hatası');
+        return res.data;
+      });
     }, function (e) {
       if (e && e.name === 'AbortError') throw new Error('Sunucu zaman aşımı (' + fnName + ')');
       throw new Error((e && e.message) || 'Ağ hatası — sunucuya ulaşılamadı');
@@ -51,7 +41,7 @@
             function (e) { if (timer) clearTimeout(timer); throw e; });
   }
 
-  /* ---- Paylaşılan durum senkronu (AppState.json) — eski köprüyle aynı kurallar ---- */
+  /* ---- Paylaşılan durum senkronu (AppState.json üzerinden) ---- */
   var PREFIX = 'ho_', SYNC_TS_KEY = 'ho_sync_ts', RELOAD_GUARD = 'ho_sync_reloaded';
   var NO_SYNC = { 'ho_sync_ts': 1, 'ho_active_instance': 1, 'ho_authed': 1, 'ho_current_user': 1, 'ho_closed_periods': 1, 'ho_reopened_periods': 1 };
   var pushTimer = null, origSet = Storage.prototype.setItem, origRemove = Storage.prototype.removeItem;
