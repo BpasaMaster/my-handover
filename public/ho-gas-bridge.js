@@ -106,7 +106,8 @@
     var o = {};
     for (var i = 0; i < localStorage.length; i++) {
       var k = localStorage.key(i);
-      if (isSynced(k)) o[k] = localStorage.getItem(k);
+      // GAS-4: gorevler artik Sheet'te tutulur, AppState blogunda gonderilmez.
+      if (isSynced(k) && !TODO_KEYS[k]) o[k] = localStorage.getItem(k);
     }
     return o;
   }
@@ -125,6 +126,7 @@
     var keyTs = loadKeyTs();
     var tombs = loadTombs();
     var payload = { ts: Date.now(), state: state, keyTs: keyTs, deleted: tombs };
+    if (pendingTodoWrite()) scheduleTodoPush();     // GAS-4
     gsCall('saveClientState', JSON.stringify(payload))
       .then(function (res) {
         pushing = false;
@@ -216,6 +218,203 @@
     return JSON.stringify(unionById(l, sv, localNewer, gone));
   }
 
+  /* =====================================================================
+   * GAS-4: GOREVLER SHEET UCUNDA
+   * ---------------------------------------------------------------------
+   * ho_todo / ho_todo_trash artik AppState.json blogunda degil, "Gorevler"
+   * sekmesinde SATIR BAZINDA tutulur. Istemci kodu bunu bilmez: ayni
+   * localStorage anahtarlarini okur/yazar, kopru arka planda Sheet ucuna
+   * (listTodosUI / saveTodosUI) yonlendirir.
+   *
+   * Kazanc: iki cihaz FARKLI gorevleri degistirdiginde artik hicbir
+   * carpisma olmaz — her gorev kendi satirindadir. Ayni gorevi ikisi de
+   * degistirirse _ut damgasi yeni olan kazanir.
+   * ===================================================================== */
+  var TODO_KEYS = { 'ho_todo': 1, 'ho_todo_trash': 1 };
+  var applyingTodos = false;     // kopru kendi yazarken damga/push kancasini sustur
+  var todoSeeded = false;        // AppState'ten Sheet'e tek seferlik tasima yapildi mi
+  var pushingTodos = false, todoPushPending = false;
+
+  /**
+   * Gorev listesine iki damga basar:
+   *   _ut — ICERIK degisim zamani (cakismayi bu cozer)
+   *   _so — listedeki SIRA (yeni gorev basa eklenir; sira kullanici icin anlamli)
+   * Sira degisikligi _ut'yi YUKSELTMEZ: aksi halde listenin basina bir gorev
+   * eklemek alttaki tum gorevleri "yeni degismis" yapar ve baska cihazin ayni
+   * anda yaptigi metin duzenlemesini ezer.
+   * @returns {string|null} degisen JSON, degisiklik yoksa null
+   */
+  function stampTodos(prevVal, nextVal) {
+    var after = parseArr(nextVal);
+    if (!after) return null;
+    var before = parseArr(prevVal) || [];
+    var prevById = {};
+    before.forEach(function (x) { var id = idOf(x); if (id) prevById[id] = x; });
+    var now = Date.now(), dirty = false;
+
+    function bare(o) {
+      var c = {};
+      Object.keys(o || {}).forEach(function (kk) { if (kk !== '_ut' && kk !== '_so') c[kk] = o[kk]; });
+      return JSON.stringify(c);
+    }
+
+    var out = after.map(function (x, i) {
+      var id = idOf(x);
+      if (!id) return x;
+      var old = prevById[id];
+      var c = {};
+      Object.keys(x).forEach(function (kk) { c[kk] = x[kk]; });
+      if (old && bare(old) === bare(x)) {
+        c._ut = (x._ut != null) ? x._ut : (old._ut != null ? old._ut : now);   // icerik ayni → damga korunur
+      } else {
+        c._ut = now;                                                           // yeni veya degismis
+      }
+      c._so = i;
+      if (JSON.stringify(c) !== JSON.stringify(x)) dirty = true;
+      return c;
+    });
+    return dirty ? JSON.stringify(out) : null;
+  }
+
+  /** Kopru kendi yazarken: damga basma, push tetikleme, mezar tasi uretme. */
+  function applyTodoValue(k, json) {
+    if (json === localStorage.getItem(k)) return false;
+    applyingTodos = true;
+    try { origSet.call(localStorage, k, json); } finally { applyingTodos = false; }
+    var kt = loadKeyTs(); kt[k] = 0; writeJson(KEYTS_KEY, kt);
+    return true;
+  }
+
+  /**
+   * Sheet'ten gorevleri cek, yereldekiyle kimlige gore birlestir.
+   * seedTodo/seedTrash: AppState'te kalmis eski degerler (tek seferlik tasima).
+   * @returns {boolean} yerel degisti mi (sayfa yenilemesi gerekir mi)
+   */
+  function mergeTodos(server, seedTodo, seedTrash) {
+    var gone = parseObj(origGet(GONE_KEY)) || {};
+
+    var sTodos = Array.isArray(server && server.todos) ? server.todos : [];
+    var sTrash = Array.isArray(server && server.trash) ? server.trash : [];
+    var lTodos = parseArr(localStorage.getItem('ho_todo')) || [];
+    var lTrash = parseArr(localStorage.getItem('ho_todo_trash')) || [];
+
+    // Tek seferlik tasima: AppState'te kalmis eski gorevler de birlige katilir.
+    if (!todoSeeded) {
+      var sd = parseArr(seedTodo), st = parseArr(seedTrash);
+      if (sd && sd.length) lTodos = unionById(lTodos, sd, true, gone);
+      if (st && st.length) lTrash = unionById(lTrash, st, true, gone);
+      // Tasima bittiginde eski anahtarlar AppState'ten kaldirilir (mezar tasiyla),
+      // yoksa her sayfa acilisinda ayni eski veri yeniden tohum olarak okunur.
+      if ((sd && sd.length) || (st && st.length)) {
+        markKey('ho_todo', true); markKey('ho_todo_trash', true);
+        schedulePush();
+      }
+    }
+    todoSeeded = true;
+
+    if (!allHaveIds(lTodos) || !allHaveIds(lTrash) ||
+        !allHaveIds(sTodos) || !allHaveIds(sTrash)) return false;   // kimliksiz oge → dokunma
+
+    /* Her gorev TEK bir yetkili hale sahiptir: (icerik, hangi liste).
+     * Iki liste AYRI AYRI birlestirilirse, cope tasinan gorev aktif listenin
+     * birlesiminde geri dirilir. Bu yuzden karar gorev basina, _ut damgasina
+     * gore verilir; damga ayni zamanda gorevin HANGI LISTEDE oldugunu da tasir. */
+    /* Esitlik durumunda hangi taraf kazanir?
+     *  - Cihazda GONDERILMEMIS gorev yazmasi varsa yerel: kullanicinin henuz
+     *    sunucuya ulasmamis niyeti ezilmemeli.
+     *  - Yoksa sunucu: bu cihaz zaten uzlasmis demektir; aksi halde baska cihazda
+     *    yapilan yeniden siralama (icerik degismedigi icin damga da ayni kalir)
+     *    bu cihaza asla gecmez. */
+    var localWinsTies = pendingTodoWrite();
+    var win = {}, order = [];
+    function consider(item, inTrash, isLocal) {
+      var id = idOf(item);
+      if (!id || gone[id]) return;
+      var ts = Number(item._ut || 0);
+      var cur = win[id];
+      if (!cur) { win[id] = { item: item, trash: inTrash, ts: ts, local: isLocal }; order.push(id); return; }
+      var wins = (ts > cur.ts) || (ts === cur.ts && (isLocal ? localWinsTies : !localWinsTies));
+      if (wins) win[id] = { item: item, trash: inTrash, ts: ts, local: isLocal };
+    }
+    lTodos.forEach(function (x) { consider(x, false, true); });
+    lTrash.forEach(function (x) { consider(x, true, true); });
+    sTodos.forEach(function (x) { consider(x, false, false); });
+    sTrash.forEach(function (x) { consider(x, true, false); });
+
+    var outTodos = [], outTrash = [];
+    order.forEach(function (id) { var w = win[id]; (w.trash ? outTrash : outTodos).push(w.item); });
+    // Sira _so'dan gelir; esitlikte eklenme sirasi korunur (kararli siralama).
+    function bySo(arr) {
+      return arr.map(function (x, i) { return { x: x, i: i }; })
+        .sort(function (a, b) { return (Number(a.x._so || 0) - Number(b.x._so || 0)) || (a.i - b.i); })
+        .map(function (w) { return w.x; });
+    }
+    outTodos = bySo(outTodos); outTrash = bySo(outTrash);
+
+    var changed = false;
+    if (applyTodoValue('ho_todo', JSON.stringify(outTodos))) changed = true;
+    if (applyTodoValue('ho_todo_trash', JSON.stringify(outTrash))) changed = true;
+
+    // Birlesim sunucudakinden farkliysa sunucu da uzlassin.
+    if (JSON.stringify(outTodos) !== JSON.stringify(sTodos) ||
+        JSON.stringify(outTrash) !== JSON.stringify(sTrash)) scheduleTodoPush();
+
+    return changed;
+  }
+
+  function scheduleTodoPush() {
+    if (todoPushPending) return;
+    todoPushPending = true;
+    setTimeout(function () { todoPushPending = false; pushTodos(); }, 1200);
+  }
+
+  /** Yerel gorevleri Sheet'e gonder; donen birlesmis kumeyi yerele uygula. */
+  function pushTodos() {
+    if (pushingTodos) { scheduleTodoPush(); return Promise.resolve(false); }
+    var todos = parseArr(localStorage.getItem('ho_todo')) || [];
+    var trash = parseArr(localStorage.getItem('ho_todo_trash')) || [];
+    var gone = parseObj(origGet(GONE_KEY)) || {};
+    pushingTodos = true;
+    return gsCall('saveTodosUI', todos, trash, gone)
+      .then(function (res) {
+        pushingTodos = false;
+        if (!res || res.ok === false) return false;
+        // Sunucu kabul etti → bekleyen yazma damgalarini temizle (sonsuz gonderim olmasin).
+        var kt0 = loadKeyTs(); kt0['ho_todo'] = 0; kt0['ho_todo_trash'] = 0; writeJson(KEYTS_KEY, kt0);
+        var ch = false;
+        if (applyTodoValue('ho_todo', JSON.stringify(keepUnidentified('ho_todo', res.todos || [])))) ch = true;
+        if (applyTodoValue('ho_todo_trash', JSON.stringify(keepUnidentified('ho_todo_trash', res.trash || [])))) ch = true;
+        return ch;
+      })
+      .catch(function (e) {
+        pushingTodos = false;
+        console.warn('[HO-SYNC] gorev gonderimi basarisiz, kuyrukta:', e && e.message);
+        setTimeout(scheduleTodoPush, 8000);
+        return false;
+      });
+  }
+
+  /**
+   * Sunucu kimliksiz ogeleri tutamaz (satir anahtari kimliktir). Yaniti uygularken
+   * yereldeki kimliksiz ogeler yerinde korunur; aksi halde sessizce silinirlerdi.
+   */
+  function keepUnidentified(k, serverList) {
+    var local = parseArr(localStorage.getItem(k)) || [];
+    var orphans = local.filter(function (x) { return !idOf(x); });
+    if (!orphans.length) return serverList;
+    return orphans.concat(serverList);
+  }
+
+  /** Sheet'ten gorevleri cek. seed* yalnizca ilk cagrida AppState'ten gelir. */
+  function pullTodos(seedTodo, seedTrash) {
+    return gsCall('listTodosUI')
+      .then(function (res) { return mergeTodos(res || { todos: [], trash: [] }, seedTodo, seedTrash); })
+      .catch(function (e) {
+        console.warn('[HO-SYNC] gorev cekilemedi:', e && e.message);
+        return false;
+      });
+  }
+
   function pruneGone(g) {
     var cut = Date.now() - GONE_TTL, out = {};
     Object.keys(g || {}).forEach(function (k) { if (Number(g[k]) > cut) out[k] = g[k]; });
@@ -233,17 +432,39 @@
    * Bir görev ho_todo'dan da ho_todo_trash'ten de çıktıysa KALICI silinmiştir
    * ("Çöpü Boşalt"). Kimliği mezar taşına yazılır ki birleştirme onu geri getirmesin.
    */
+  var goneCandidates = {}, goneConfirmTimer = null;
+
   function trackGone(k, prevVal, nextVal) {
     if (k !== 'ho_todo' && k !== 'ho_todo_trash') return;
     var before = parseArr(prevVal), after = parseArr(nextVal);
     if (!before || !after) return;
-    var other = k === 'ho_todo' ? 'ho_todo_trash' : 'ho_todo';
     var still = {};
     after.forEach(function (x) { var id = idOf(x); if (id) still[id] = 1; });
-    (parseArr(localStorage.getItem(other)) || []).forEach(function (x) { var id = idOf(x); if (id) still[id] = 1; });
-    var gone = parseObj(origGet(GONE_KEY)) || {}, now = Date.now(), dirty = false;
-    before.forEach(function (x) { var id = idOf(x); if (id && !still[id] && !gone[id]) { gone[id] = now; dirty = true; } });
-    if (dirty) { origSet.call(localStorage, GONE_KEY, JSON.stringify(pruneGone(gone))); markKey(GONE_KEY, false); }
+    var now = Date.now();
+    before.forEach(function (x) { var id = idOf(x); if (id && !still[id]) goneCandidates[id] = now; });
+    // GAS-4: "cope at" islemi ho_todo ve ho_todo_trash'i AYRI AYRI yazar. Ilk yazmanin
+    // hemen ardindan karar verilirse, cope giden gorev kalici silinmis sanilir ve
+    // sunucudan gercekten silinir. Bu yuzden karar kardes yazma bitsin diye ertelenir.
+    if (goneConfirmTimer) clearTimeout(goneConfirmTimer);
+    goneConfirmTimer = setTimeout(confirmGone, 400);
+  }
+
+  /** Aday kimlikler iki listenin HICBIRINDE kalmadiysa kalici silinmistir. */
+  function confirmGone() {
+    goneConfirmTimer = null;
+    var cand = goneCandidates; goneCandidates = {};
+    var ids = Object.keys(cand);
+    if (!ids.length) return;
+    var still = {};
+    ['ho_todo', 'ho_todo_trash'].forEach(function (key) {
+      (parseArr(localStorage.getItem(key)) || []).forEach(function (x) { var id = idOf(x); if (id) still[id] = 1; });
+    });
+    var gone = parseObj(origGet(GONE_KEY)) || {}, dirty = false;
+    ids.forEach(function (id) { if (!still[id] && !gone[id]) { gone[id] = cand[id]; dirty = true; } });
+    if (!dirty) return;
+    origSet.call(localStorage, GONE_KEY, JSON.stringify(pruneGone(gone)));
+    markKey(GONE_KEY, false);
+    scheduleTodoPush();        // kalici silme sunucuya hemen yayilsin
   }
 
   /**
@@ -272,6 +493,7 @@
 
     Object.keys(keys).forEach(function (k) {
       if (k === GONE_KEY) return;
+      if (TODO_KEYS[k]) return;             // GAS-4: Sheet ucu yonetir
       var sVal = Object.prototype.hasOwnProperty.call(serverState, k) ? serverState[k] : null;
       var lVal = localStorage.getItem(k);
       var sTs = Number(serverKeyTs[k] || serverTs || 0);
@@ -318,6 +540,7 @@
       if (!isSynced(k)) continue;
       sv = Object.prototype.hasOwnProperty.call(serverState, k) ? serverState[k] : null;
       lv = localStorage.getItem(k);
+      if (TODO_KEYS[k]) { kt[k] = 0; continue; }                                              // GAS-4: Sheet ucu yonetir
       if (LIST_KEYS[k] || MAP_OF_LISTS[k]) { kt[k] = Number(serverKeyTs[k] || serverTs || 0); continue; } // birleşme halleder
       if (sv === null || sv !== lv) kt[k] = now;                            // yerelde farklı → yerel kazanır
       else kt[k] = Number(serverKeyTs[k] || serverTs || 0);                 // aynı → sunucu damgası
@@ -409,17 +632,26 @@
       pullDone = true;
       // Bekleyen yerel değişiklik varsa hemen gönder (geçişte kurtarılan veriler dahil).
       if (firstRun || Object.keys(loadTombs()).length || hasUnsentKeys(data.keyTs || {}, Number(data.ts) || 0)) schedulePush();
-      if (!changed) return;
-      if (auto) { pendingReload = true; applyWhenSafe(); return; }   // düzenli yenileme: güvenli ana ertele
-      if (!sessionStorage.getItem(RELOAD_GUARD)) {                   // açılış çekmesi: hemen uygula
-        sessionStorage.setItem(RELOAD_GUARD, '1');
-        location.reload();
-      }
+      // GAS-4: gorevler ayri uctan gelir; AppState'te kalmis eski degerler tasima tohumu olur.
+      return pullTodos(data.state['ho_todo'], data.state['ho_todo_trash']).then(function (todoChanged) {
+        if (!changed && !todoChanged) return;
+        if (auto) { pendingReload = true; applyWhenSafe(); return; }   // düzenli yenileme: güvenli ana ertele
+        if (!sessionStorage.getItem(RELOAD_GUARD)) {                   // açılış çekmesi: hemen uygula
+          sessionStorage.setItem(RELOAD_GUARD, '1');
+          location.reload();
+        }
+      });
     }).catch(function (e) {
       console.warn('[HO-SYNC] pull:', e && e.message);
       // Çekme başarısızsa damgaya DOKUNMA; bir sonraki denemede yine çekilsin.
       setTimeout(pullOnce, 15000);
     });
+  }
+
+  /** Gorev anahtarlarindan biri yerelde damgalanmis mi (gonderilmeyi bekliyor)? */
+  function pendingTodoWrite() {
+    var kt = loadKeyTs();
+    return Number(kt['ho_todo'] || 0) > 0 || Number(kt['ho_todo_trash'] || 0) > 0;
   }
 
   function hasUnsentKeys(serverKeyTs, serverTs) {
@@ -434,6 +666,12 @@
   /* ---- localStorage kancaları ---- */
   Storage.prototype.setItem = function (k, v) {
     var prev = (this === window.localStorage && isSynced(k)) ? this.getItem(k) : null;
+    // GAS-4: gorev listelerinde degisen/yeni ogelere guncelleme damgasi (_ut) basilir;
+    // satir bazli birlestirme hangi tarafin daha yeni oldugunu buradan anlar.
+    if (this === window.localStorage && TODO_KEYS[k] && !applyingTodos) {
+      var stamped = stampTodos(prev, String(v));
+      if (stamped !== null) { v = stamped; arguments[1] = stamped; }
+    }
     origSet.apply(this, arguments);
     if (this === window.localStorage && isSynced(k)) {
       if (k === 'ho_todo' || k === 'ho_todo_trash') trackGone(k, prev, String(v));
