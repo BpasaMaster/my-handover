@@ -72,10 +72,7 @@
   var NO_SYNC = {
     'ho_sync_ts': 1, 'ho_active_instance': 1, 'ho_authed': 1, 'ho_current_user': 1,
     'ho_closed_periods': 1, 'ho_reopened_periods': 1,
-    // GAS-3: Mürettebat/Destek Gemisi dosya listeleri yalnızca blob: URL tutar
-    // (URL.createObjectURL). Bu adresler SADECE oluşturulduğu sekmede geçerlidir;
-    // başka cihaza gönderilirse orada açılmayan ölü bağlar oluşur. Paylaşılmaz.
-    'ho_crew_files': 1, 'ho_vessel_files': 1,
+    // GAS-3: hangi dosyanin SECILI oldugu cihaza ozel bir tercihtir, paylasilmaz.
     'ho_active_crew_pdf': 1, 'ho_active_vessel_pdf': 1
   };
 
@@ -380,6 +377,7 @@
     reorderEntries: function (catId, ids, periodKey) { return gsCall('reorderEntriesUI', catId, ids, periodKey || ''); },
     saveRoutedAttachment: function (userName, categoryName, status, fileName, mimeType, base64) { return gsCall('saveRoutedAttachmentUI', userName, categoryName, status, fileName, mimeType, base64); },
     reRouteAttachment: function (fileId, userName, categoryName, newStatus) { return gsCall('reRouteAttachmentOnStatusUI', fileId, userName, categoryName, newStatus); },
-    listCommonNotes: function () { return gsCall('listCommonPendingNotesUI'); }
+    listCommonNotes: function () { return gsCall('listCommonPendingNotesUI'); },
+    getAttachment: function (fileId) { return gsCall('getAttachmentUI', fileId); }
   };
 })();
