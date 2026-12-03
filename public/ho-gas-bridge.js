@@ -172,17 +172,42 @@
     return changed;
   }
 
+  /**
+   * GEÇİŞ (v1 → v2): Bu cihazda daha önce anahtar damgası tutulmamışsa, yereldeki
+   * mevcut veriyi damgasız bırakmak onu sunucuya KAYBETTİRİR (damgasız anahtar
+   * her zaman kaybeder). Bu yüzden ilk çalıştırmada: sunucudakinden FARKLI olan
+   * her yerel anahtar "az önce değişmiş" sayılır ve yukarı gönderilir; aynı olan
+   * anahtarlar sunucu damgasını alır. Böylece v1'in blok yazmasıyla sunucudan
+   * silinmiş ama cihazda duran veriler (ör. ho_todo) geri kazanılır.
+   */
+  function seedKeyTs(serverState, serverKeyTs, serverTs) {
+    var kt = {}, now = Date.now(), i, k, sv, lv;
+    for (i = 0; i < localStorage.length; i++) {
+      k = localStorage.key(i);
+      if (!isSynced(k)) continue;
+      sv = Object.prototype.hasOwnProperty.call(serverState, k) ? serverState[k] : null;
+      lv = localStorage.getItem(k);
+      if (sv === null || sv !== lv) kt[k] = now;                            // yerelde farklı → yerel kazanır
+      else kt[k] = Number(serverKeyTs[k] || serverTs || 0);                 // aynı → sunucu damgası
+    }
+    writeJson(KEYTS_KEY, kt);
+    writeJson(TOMB_KEY, {});
+    console.info('[HO-SYNC] v2 geçişi: ' + Object.keys(kt).length + ' anahtar damgalandı');
+  }
+
   /** Açılışta sunucudan çek ve birleştir. */
   function pullOnce() {
+    var firstRun = origGet(KEYTS_KEY) === null;
     return gsCall('getClientState').then(function (payload) {
       if (!payload) return;
       var data = typeof payload === 'string' ? JSON.parse(payload) : payload;
       if (!data || !data.state) return;
+      if (firstRun) seedKeyTs(data.state, data.keyTs || {}, Number(data.ts) || 0);
       var changed = mergeServerState(data.state, data.keyTs || {}, Number(data.ts) || 0);
       origSet.call(localStorage, SYNC_TS_KEY, String(Number(data.ts) || 0));
       pullDone = true;
-      // Bekleyen yerel değişiklik varsa hemen gönder.
-      if (Object.keys(loadTombs()).length || hasUnsentKeys(data.keyTs || {}, Number(data.ts) || 0)) schedulePush();
+      // Bekleyen yerel değişiklik varsa hemen gönder (geçişte kurtarılan veriler dahil).
+      if (firstRun || Object.keys(loadTombs()).length || hasUnsentKeys(data.keyTs || {}, Number(data.ts) || 0)) schedulePush();
       if (changed && !sessionStorage.getItem(RELOAD_GUARD)) {
         sessionStorage.setItem(RELOAD_GUARD, '1');
         location.reload();
