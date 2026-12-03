@@ -622,27 +622,68 @@
     chipEl.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:2147483000;' +
       'background:#1d4ed8;color:#fff;font:600 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;' +
       'padding:10px 16px;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,.25);cursor:pointer;';
-    var go = function () { pendingReload = false; location.reload(); };
+    var go = function () { pendingReload = false; markSyncReload(); location.reload(); };
     chipEl.onclick = go;
     chipEl.onkeydown = function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } };
     (document.body || document.documentElement).appendChild(chipEl);
   }
   function hideChip() { if (chipEl && chipEl.parentNode) chipEl.parentNode.removeChild(chipEl); chipEl = null; }
 
+  /**
+   * Bu yenilemeyi OTOMATIK SENKRON baslatti diye isaretler.
+   * Uygulama acilista bir "hos geldin" zili calar; senkron sayfayi her
+   * yeniledinde o zil yeniden caliyor ve dakikada bir zil sesi duyuluyordu.
+   * Isaret uygulama tarafindan okunup silinir (sessionStorage: sekmeye ozel).
+   */
+  function markSyncReload() {
+    try { sessionStorage.setItem('ho_sync_reload', '1'); } catch (e) {}
+  }
+
   /** Bekleyen yenilemeyi güvenli ana kadar ertele. */
   function applyWhenSafe() {
     if (!pendingReload) return;
     if (userBusy()) { showChip(); setTimeout(applyWhenSafe, 8000); return; }
-    pendingReload = false; hideChip(); location.reload();
+    pendingReload = false; hideChip(); markSyncReload(); location.reload();
+  }
+
+  /* -------------------------------------------------------------------------
+   * KULLANICI AYARI
+   * -----------------------------------------------------------------------
+   * Otomatik senkron artik ayarlar ekranindan yonetilir (ho_settings):
+   *   autoSyncEnabled — kapaliyken HIC zamanlayici kurulmaz, sunucuya hic
+   *                     istek gitmez (acilistaki tek seferlik cekme haric).
+   *   autoSyncMinutes — secilen aralik AYNEN uygulanir; eskisi gibi kullanici
+   *                     bostayken aralik uzatilmaz, yoksa "secilen sure"
+   *                     gercekte uygulanmamis olurdu.
+   * Arka plandaki sekme yine atlanir: bu araligi degistirmez, yalnizca gorunur
+   * olmayan sekmenin Apps Script gunluk kotasini yemesini onler.
+   * ----------------------------------------------------------------------- */
+  var SYNC_MIN_MINUTES = 1, SYNC_MAX_MINUTES = 240;
+
+  function syncPrefs() {
+    var def = { enabled: true, ms: AUTO_ACTIVE_MS };
+    try {
+      var raw = origGet('ho_settings');
+      if (!raw) return def;
+      var st = JSON.parse(raw);
+      if (!st || typeof st !== 'object') return def;
+      var on = (st.autoSyncEnabled === undefined) ? true : !!st.autoSyncEnabled;
+      var m = Number(st.autoSyncMinutes);
+      if (!isFinite(m) || m <= 0) m = AUTO_ACTIVE_MS / 60000;
+      m = Math.min(SYNC_MAX_MINUTES, Math.max(SYNC_MIN_MINUTES, m));
+      return { enabled: on, ms: Math.round(m * 60000) };
+    } catch (e) { return def; }
   }
 
   function scheduleAuto() {
-    if (autoTimer) clearTimeout(autoTimer);
-    var active = (Date.now() - lastTouch) < ACTIVE_WINDOW_MS;
-    autoTimer = setTimeout(autoTick, active ? AUTO_ACTIVE_MS : AUTO_IDLE_MS);
+    if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+    var pref = syncPrefs();
+    if (!pref.enabled) return;                 // kapali: zamanlayici kurulmaz
+    autoTimer = setTimeout(autoTick, pref.ms);
   }
 
   function autoTick() {
+    if (!syncPrefs().enabled) { autoTimer = null; return; }   // bu arada kapatildiysa dur
     if (document.visibilityState !== 'visible') { scheduleAuto(); return; }  // arka sekme kotayı yemesin
     pullOnce(true);
     // Sheet kayıtları: uygulamanın kendi senkronu, sayfa yenilemeden
@@ -669,6 +710,7 @@
         if (auto) { pendingReload = true; applyWhenSafe(); return; }   // düzenli yenileme: güvenli ana ertele
         if (!sessionStorage.getItem(RELOAD_GUARD)) {                   // açılış çekmesi: hemen uygula
           sessionStorage.setItem(RELOAD_GUARD, '1');
+          markSyncReload();
           location.reload();
         }
       });
@@ -738,7 +780,15 @@
   });
 
   /** Uygulamanın elle senkron tetiklemesi için (isteğe bağlı). */
-  window.HO_SYNC = { push: function () { retryDelay = 0; flushPush(); }, pull: pullOnce, auto: autoTick };
+  window.HO_SYNC = {
+    push: function () { retryDelay = 0; flushPush(); },
+    pull: pullOnce,
+    auto: autoTick,
+    // Ayar degistiginde uygulama bunu cagirir: yeni aralik SAYFA YENILENMEDEN
+    // gecerli olur, kapatildiysa bekleyen zamanlayici hemen iptal edilir.
+    reschedule: function () { scheduleAuto(); return syncPrefs(); },
+    prefs: syncPrefs
+  };
 
   /* ---- Uygulamanın kullandığı API (imzalar değişmedi) ---- */
   window.HO_GAS = {
