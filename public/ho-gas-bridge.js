@@ -428,7 +428,7 @@
    * hicbir cihazda durmuyordur ve hicbir sey geri gelmez.
    * ------------------------------------------------------------------------- */
   var GONE_RESET_TAG = 'hogas_gone_reset';
-  var GONE_RESET_VER = '2026-12-03-gas4';
+  var GONE_RESET_VER = '2026-12-03-gas5';   // gas5: cikarimla yazilmis hatali kayitlari temizler
 
   function resetBadTombstones() {
     try {
@@ -457,42 +457,33 @@
   }
 
   /**
-   * Bir görev ho_todo'dan da ho_todo_trash'ten de çıktıysa KALICI silinmiştir
-   * ("Çöpü Boşalt"). Kimliği mezar taşına yazılır ki birleştirme onu geri getirmesin.
+   * KALICI SILME — YALNIZCA ACIK BILDIRIMLE
+   * -------------------------------------------------------------------------
+   * Kopru eskiden ho_todo listesinin KISALMASINDAN kalici silme cikariyordu.
+   * Bu yanlisti: listeyi kisaltan tek sey silme degil. JSON yedegini geri
+   * yuklemek listeyi bastan yazar; eski listede olup yenisinde olmayan her
+   * gorev "kalici silindi" sanilip Sheet'teki satiri da siliniyordu. Ayni sey,
+   * uygulama listeyi bir an kisa yazdiginda da oluyordu.
+   *
+   * Artik mezar tasini YALNIZCA uygulamanin kalici silme islevi yazdirir
+   * (index.html > _purgeTodos > HO_SYNC.purge). Kopru hicbir seyi tahmin etmez.
+   *
+   * Bildirim ulasmazsa en kotusu silinen gorev baska bir cihazdan geri gelir;
+   * veri kaybolmaz. Ters yon — duran gorevin sessizce silinmesi — kabul edilemez.
    */
-  var goneCandidates = {}, goneConfirmTimer = null;
-
-  function trackGone(k, prevVal, nextVal) {
-    if (k !== 'ho_todo' && k !== 'ho_todo_trash') return;
-    var before = parseArr(prevVal), after = parseArr(nextVal);
-    if (!before || !after) return;
-    var still = {};
-    after.forEach(function (x) { var id = idOf(x); if (id) still[id] = 1; });
-    var now = Date.now();
-    before.forEach(function (x) { var id = idOf(x); if (id && !still[id]) goneCandidates[id] = now; });
-    // GAS-4: "cope at" islemi ho_todo ve ho_todo_trash'i AYRI AYRI yazar. Ilk yazmanin
-    // hemen ardindan karar verilirse, cope giden gorev kalici silinmis sanilir ve
-    // sunucudan gercekten silinir. Bu yuzden karar kardes yazma bitsin diye ertelenir.
-    if (goneConfirmTimer) clearTimeout(goneConfirmTimer);
-    goneConfirmTimer = setTimeout(confirmGone, 400);
-  }
-
-  /** Aday kimlikler iki listenin HICBIRINDE kalmadiysa kalici silinmistir. */
-  function confirmGone() {
-    goneConfirmTimer = null;
-    var cand = goneCandidates; goneCandidates = {};
-    var ids = Object.keys(cand);
-    if (!ids.length) return;
-    var still = {};
-    ['ho_todo', 'ho_todo_trash'].forEach(function (key) {
-      (parseArr(localStorage.getItem(key)) || []).forEach(function (x) { var id = idOf(x); if (id) still[id] = 1; });
+  function markGone(ids) {
+    if (!Array.isArray(ids) || !ids.length) return 0;
+    var gone = parseObj(origGet(GONE_KEY)) || {}, now = Date.now(), n = 0;
+    ids.forEach(function (x) {
+      var id = (x && x.id != null) ? String(x.id) : String(x || '');
+      if (!id || gone[id]) return;
+      gone[id] = now; n++;
     });
-    var gone = parseObj(origGet(GONE_KEY)) || {}, dirty = false;
-    ids.forEach(function (id) { if (!still[id] && !gone[id]) { gone[id] = cand[id]; dirty = true; } });
-    if (!dirty) return;
+    if (!n) return 0;
     origSet.call(localStorage, GONE_KEY, JSON.stringify(pruneGone(gone)));
     markKey(GONE_KEY, false);
-    scheduleTodoPush();        // kalici silme sunucuya hemen yayilsin
+    scheduleTodoPush();
+    return n;
   }
 
   /**
@@ -747,7 +738,6 @@
     }
     origSet.apply(this, arguments);
     if (this === window.localStorage && isSynced(k)) {
-      if (k === 'ho_todo' || k === 'ho_todo_trash') trackGone(k, prev, String(v));
       markKey(k, false); schedulePush();
     }
   };
@@ -787,7 +777,9 @@
     // Ayar degistiginde uygulama bunu cagirir: yeni aralik SAYFA YENILENMEDEN
     // gecerli olur, kapatildiysa bekleyen zamanlayici hemen iptal edilir.
     reschedule: function () { scheduleAuto(); return syncPrefs(); },
-    prefs: syncPrefs
+    prefs: syncPrefs,
+    // Uygulamanin kalici silme islevi cagirir; baska hicbir sey mezar tasi yazmaz.
+    purge: markGone
   };
 
   /* ---- Uygulamanın kullandığı API (imzalar değişmedi) ---- */
