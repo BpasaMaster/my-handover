@@ -415,6 +415,34 @@
       });
   }
 
+  /* ---------------------------------------------------------------------------
+   * TEK SEFERLIK MEZAR TASI TEMIZLIGI
+   * -------------------------------------------------------------------------
+   * Eski birlestirme hatasi, bos bir tarayici dolu olanin listesini silince
+   * dusen gorevlerin TAMAMINI tek bir milisaniyede "kalici silinmis" damgaladi.
+   * Bu damgalar Sheet'e gecince gorevler satir olarak da silinirdi.
+   *
+   * Bu temizlik her cihazda bir kez, senkrondan ONCE calisir ve mezar taslarini
+   * bosaltir. Guvenlidir: mezar tasinin kaldirilmasi yalnizca HALA BIR CIHAZDA
+   * DURAN gorevleri geri getirir. Kullanici gercekten kalici sildiyse gorev
+   * hicbir cihazda durmuyordur ve hicbir sey geri gelmez.
+   * ------------------------------------------------------------------------- */
+  var GONE_RESET_TAG = 'hogas_gone_reset';
+  var GONE_RESET_VER = '2026-12-03-gas4';
+
+  function resetBadTombstones() {
+    try {
+      if (origGet(GONE_RESET_TAG) === GONE_RESET_VER) return;
+      var cur = parseObj(origGet(GONE_KEY));
+      var n = cur ? Object.keys(cur).length : 0;
+      origSet.call(localStorage, GONE_KEY, '{}');
+      markKey(GONE_KEY, true);                   // sunucudaki kopya da mezar tasiyla dussun
+      origSet.call(localStorage, GONE_RESET_TAG, GONE_RESET_VER);
+      if (n) console.info('[HO-SYNC] eski hatali kalici-silme kaydi temizlendi: ' + n + ' adet');
+    } catch (e) {}
+  }
+  resetBadTombstones();
+
   function pruneGone(g) {
     var cut = Date.now() - GONE_TTL, out = {};
     Object.keys(g || {}).forEach(function (k) { if (Number(g[k]) > cut) out[k] = g[k]; });
@@ -478,7 +506,10 @@
     var changed = false, needPush = false;
 
     // Mezar taşları iki taraftan birleşir; silinmiş kimlikler hiçbir listede dirilmez.
-    var gone = mergeGone(parseObj(origGet(GONE_KEY)), parseObj(serverState[GONE_KEY]));
+    // Temizlik mezar tasi hala gonderilmemisse sunucudaki ESKI kopyayi geri alma;
+    // aksi halde az once temizlenen hatali kayitlar sunucudan tekrar inerdi.
+    var goneTombPending = Number(tombs[GONE_KEY] || 0) > 0;
+    var gone = mergeGone(parseObj(origGet(GONE_KEY)), goneTombPending ? null : parseObj(serverState[GONE_KEY]));
     var goneStr = JSON.stringify(gone);
     if (goneStr !== origGet(GONE_KEY)) {
       origSet.call(localStorage, GONE_KEY, goneStr);
