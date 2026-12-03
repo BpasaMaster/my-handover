@@ -200,8 +200,77 @@
     console.info('[HO-SYNC] v2 geçişi: ' + Object.keys(kt).length + ' anahtar damgalandı');
   }
 
-  /** Açılışta sunucudan çek ve birleştir. */
-  function pullOnce() {
+  /* ---------------------------------------------------------------------------
+   * DÜZENLİ OTOMATİK YENİLEME
+   * -------------------------------------------------------------------------
+   * Çekme eskiden YALNIZCA sayfa açılışında yapılıyordu: bir cihazda yapılan
+   * değişiklik, diğer cihaz sayfayı yenileyene kadar görünmüyordu.
+   *
+   * Paylaşılan durum (görevler, kullanıcılar, kategoriler, ayarlar) React'e
+   * açılışta okunduğu için uygulanması sayfa yenilemesi ister. Kullanıcı yazarken
+   * yenilemek yazılanı kaybettirir; bu yüzden yenileme yalnızca kullanıcı boştayken
+   * yapılır, meşgulse ekranın altında "yenile" düğmesi belirir ve boşalınca uygulanır.
+   *
+   * Sheet kayıtları (girdiler/raporlar) React durumunda tutulduğu için uygulamanın
+   * kendi syncFromServer'ı ile SAYFA YENİLENMEDEN tazelenir (window.__HO_REFRESH).
+   *
+   * Aralık uyarlanabilir: Apps Script tüketici hesabında günlük çalıştırma süresi
+   * 90 dakikayla sınırlı. Açık ama kullanılmayan bir sekmenin kotayı tüketmemesi için
+   * etkin çalışmada 90 sn, boştayken 5 dk; sekme arkadayken durur.
+   * ------------------------------------------------------------------------- */
+  var AUTO_ACTIVE_MS = 90000, AUTO_IDLE_MS = 300000, IDLE_AFTER_MS = 20000, ACTIVE_WINDOW_MS = 300000;
+  var lastTouch = Date.now(), pendingReload = false, chipEl = null, autoTimer = null;
+
+  ['keydown', 'pointerdown', 'wheel'].forEach(function (ev) {
+    window.addEventListener(ev, function () { lastTouch = Date.now(); }, true);
+  });
+
+  /** Kullanıcı şu an bir şeye yazıyor ya da az önce dokundu mu? */
+  function userBusy() {
+    var el = document.activeElement;
+    if (el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable)) return true;
+    return (Date.now() - lastTouch) < IDLE_AFTER_MS;
+  }
+
+  function showChip() {
+    if (chipEl) return;
+    chipEl = document.createElement('div');
+    chipEl.textContent = '↻ Yeni veri geldi — yenile';
+    chipEl.setAttribute('role', 'button');
+    chipEl.setAttribute('tabindex', '0');
+    chipEl.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:2147483000;' +
+      'background:#1d4ed8;color:#fff;font:600 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;' +
+      'padding:10px 16px;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,.25);cursor:pointer;';
+    var go = function () { pendingReload = false; location.reload(); };
+    chipEl.onclick = go;
+    chipEl.onkeydown = function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } };
+    (document.body || document.documentElement).appendChild(chipEl);
+  }
+  function hideChip() { if (chipEl && chipEl.parentNode) chipEl.parentNode.removeChild(chipEl); chipEl = null; }
+
+  /** Bekleyen yenilemeyi güvenli ana kadar ertele. */
+  function applyWhenSafe() {
+    if (!pendingReload) return;
+    if (userBusy()) { showChip(); setTimeout(applyWhenSafe, 8000); return; }
+    pendingReload = false; hideChip(); location.reload();
+  }
+
+  function scheduleAuto() {
+    if (autoTimer) clearTimeout(autoTimer);
+    var active = (Date.now() - lastTouch) < ACTIVE_WINDOW_MS;
+    autoTimer = setTimeout(autoTick, active ? AUTO_ACTIVE_MS : AUTO_IDLE_MS);
+  }
+
+  function autoTick() {
+    if (document.visibilityState !== 'visible') { scheduleAuto(); return; }  // arka sekme kotayı yemesin
+    pullOnce(true);
+    // Sheet kayıtları: uygulamanın kendi senkronu, sayfa yenilemeden
+    if (typeof window.__HO_REFRESH === 'function') { try { window.__HO_REFRESH(); } catch (e) {} }
+    scheduleAuto();
+  }
+
+  /** Açılışta sunucudan çek ve birleştir. auto=true ise yenileme ertelenebilir. */
+  function pullOnce(auto) {
     var firstRun = origGet(KEYTS_KEY) === null;
     return gsCall('getClientState').then(function (payload) {
       if (!payload) return;
@@ -213,7 +282,9 @@
       pullDone = true;
       // Bekleyen yerel değişiklik varsa hemen gönder (geçişte kurtarılan veriler dahil).
       if (firstRun || Object.keys(loadTombs()).length || hasUnsentKeys(data.keyTs || {}, Number(data.ts) || 0)) schedulePush();
-      if (changed && !sessionStorage.getItem(RELOAD_GUARD)) {
+      if (!changed) return;
+      if (auto) { pendingReload = true; applyWhenSafe(); return; }   // düzenli yenileme: güvenli ana ertele
+      if (!sessionStorage.getItem(RELOAD_GUARD)) {                   // açılış çekmesi: hemen uygula
         sessionStorage.setItem(RELOAD_GUARD, '1');
         location.reload();
       }
@@ -250,8 +321,13 @@
   window.addEventListener('online', function () { retryDelay = 0; flushPush(); if (!pullDone) pullOnce(); });
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState !== 'visible') return;
+    lastTouch = Date.now();
     if (Object.keys(loadTombs()).length || retryTimer) { retryDelay = 0; flushPush(); }
+    pullOnce(true);                                                  // sekmeye dönünce hemen tazele
+    if (typeof window.__HO_REFRESH === 'function') { try { window.__HO_REFRESH(); } catch (e) {} }
+    scheduleAuto();
   });
+  scheduleAuto();
   // Sekme kapanırken bekleyen gönderimi son bir kez dene (tarayıcı izin verirse).
   window.addEventListener('pagehide', function () {
     if (!pushTimer && !retryTimer) return;
@@ -262,7 +338,7 @@
   });
 
   /** Uygulamanın elle senkron tetiklemesi için (isteğe bağlı). */
-  window.HO_SYNC = { push: function () { retryDelay = 0; flushPush(); }, pull: pullOnce };
+  window.HO_SYNC = { push: function () { retryDelay = 0; flushPush(); }, pull: pullOnce, auto: autoTick };
 
   /* ---- Uygulamanın kullandığı API (imzalar değişmedi) ---- */
   window.HO_GAS = {
