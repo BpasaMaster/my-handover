@@ -1,14 +1,32 @@
 /* =============================================================================
  * THE HANDOVER — GAS API KÖPRÜSÜ (sunucu-taraflı vekil üzerinden)
  * =============================================================================
- * Eski cihaz-başı yapılandırmanın yerine, köprü artık Vercel'in kendi sunucu
- * fonksiyonunu (/api/gas) çağırır. API anahtarı ve GAS URL'si Vercel ortam
- * değişkenlerinde tutulur; istemci bunları ne görür ne saklar. Cihaz başına
- * kurulum gerekmez — my-handover.vercel.app adresini açan her tarayıcıda
- * window.HO_GAS otomatik hazır olur.
+ * Köprü, Vercel'in kendi sunucu fonksiyonunu (/api/gas) çağırır. API anahtarı ve
+ * GAS URL'si Vercel ortam değişkenlerinde tutulur; istemci bunları ne görür ne
+ * saklar. Cihaz başına kurulum gerekmez.
  *
- * Uygulama kodunda hiçbir değişiklik gerekmez; window.HO_GAS metod imzaları
- * eski sürümle birebir aynıdır.
+ * Uygulama kodunda değişiklik gerekmez; window.HO_GAS metod imzaları aynıdır.
+ *
+ * ---------------------------------------------------------------------------
+ * PAYLAŞILAN DURUM SENKRONU — ANAHTAR BAZLI BİRLEŞTİRME (v2)
+ * ---------------------------------------------------------------------------
+ * v1'deki iki hata düzeltildi:
+ *
+ *  (1) ho_sync_ts, gönderim BAŞARILI OLMADAN yerelde ileri alınıyordu. Gönderim
+ *      başarısız olduğunda yerel damga sunucununkinden ileri kalıyor, bir daha
+ *      ASLA çekme yapılmıyordu — cihaz kalıcı olarak yalnızlaşıyordu.
+ *      Şimdi: damga yalnızca sunucu onayından sonra yazılır.
+ *
+ *  (2) Tüm durum tek blok halinde "son yazan kazanır" mantığıyla gönderiliyordu.
+ *      A cihazı gönderince B cihazının anahtarları (ör. ho_todo) siliniyordu.
+ *      Şimdi: her anahtarın kendi değişim damgası var (hogas_keyts, cihaza özel,
+ *      ho_ öneki YOK → kendisi senkronlanmaz). Çekmede ve sunucu birleştirmesinde
+ *      anahtar bazında daha yeni olan kazanır. Bir cihaz artık diğerinin daha
+ *      yeni verisini silemez.
+ *
+ *  Ek: Gönderilemeyen değişiklikler kuyrukta kalır; üstel geri çekilmeyle,
+ *  ağ geri geldiğinde (online) ve sekme öne alındığında yeniden denenir.
+ *  Silinen anahtarlar mezar taşı (tombstone) ile bildirilir ki silme de yayılsın.
  * ============================================================================= */
 (function () {
   'use strict';
@@ -41,40 +59,182 @@
             function (e) { if (timer) clearTimeout(timer); throw e; });
   }
 
-  /* ---- Paylaşılan durum senkronu (AppState.json üzerinden) ---- */
-  var PREFIX = 'ho_', SYNC_TS_KEY = 'ho_sync_ts', RELOAD_GUARD = 'ho_sync_reloaded';
-  var NO_SYNC = { 'ho_sync_ts': 1, 'ho_active_instance': 1, 'ho_authed': 1, 'ho_current_user': 1, 'ho_closed_periods': 1, 'ho_reopened_periods': 1 };
-  var pushTimer = null, origSet = Storage.prototype.setItem, origRemove = Storage.prototype.removeItem;
+  /* ========================= DURUM SENKRONU ========================= */
+
+  var PREFIX = 'ho_';
+  var SYNC_TS_KEY = 'ho_sync_ts';           // en son BAŞARIYLA uzlaşılan sunucu damgası
+  var RELOAD_GUARD = 'ho_sync_reloaded';
+  // Cihaza özel defterler — ho_ öneki YOK, bu yüzden hiçbir zaman senkronlanmazlar.
+  var KEYTS_KEY = 'hogas_keyts';            // { anahtar: yerel değişim ms }
+  var TOMB_KEY = 'hogas_tombs';             // { anahtar: silinme ms }
+
+  // Cihaza/sekmeye özel anahtarlar asla paylaşılmaz.
+  var NO_SYNC = {
+    'ho_sync_ts': 1, 'ho_active_instance': 1, 'ho_authed': 1, 'ho_current_user': 1,
+    'ho_closed_periods': 1, 'ho_reopened_periods': 1
+  };
+
+  var origSet = Storage.prototype.setItem;
+  var origRemove = Storage.prototype.removeItem;
+  var pushTimer = null, retryTimer = null, retryDelay = 0, pushing = false, pullDone = false;
+
   function isSynced(k) { return !!k && k.indexOf(PREFIX) === 0 && !NO_SYNC[k]; }
-  function collectState() { var o = {}; for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (isSynced(k)) o[k] = localStorage.getItem(k); } return o; }
+
+  function readJson(k, fallback) {
+    try { var v = origGet(k); return v ? (JSON.parse(v) || fallback) : fallback; }
+    catch (e) { return fallback; }
+  }
+  function origGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function writeJson(k, obj) { try { origSet.call(localStorage, k, JSON.stringify(obj)); } catch (e) {} }
+
+  function loadKeyTs() { return readJson(KEYTS_KEY, {}); }
+  function loadTombs() { return readJson(TOMB_KEY, {}); }
+
+  /** Bir anahtarın yerel değişim damgasını kaydet (silinmişse mezar taşı). */
+  function markKey(k, removed) {
+    var now = Date.now();
+    var kt = loadKeyTs(), tb = loadTombs();
+    if (removed) { delete kt[k]; tb[k] = now; }
+    else { kt[k] = now; delete tb[k]; }
+    writeJson(KEYTS_KEY, kt);
+    writeJson(TOMB_KEY, tb);
+  }
+
+  function collectState() {
+    var o = {};
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (isSynced(k)) o[k] = localStorage.getItem(k);
+    }
+    return o;
+  }
+
+  /** Gönderimi 1,5 sn geciktirerek sıraya al (ardışık yazmalar tek istekte toplanır). */
   function schedulePush() {
     if (pushTimer) clearTimeout(pushTimer);
-    pushTimer = setTimeout(function () {
-      var ts = Date.now();
-      origSet.call(localStorage, SYNC_TS_KEY, String(ts));
-      gsCall('saveClientState', JSON.stringify({ ts: ts, state: collectState() }))
-        .catch(function (e) { console.warn('[HO-SYNC] push:', e && e.message); });
-    }, 1500);
+    pushTimer = setTimeout(flushPush, 1500);
   }
-  Storage.prototype.setItem = function (k, v) { origSet.apply(this, arguments); if (this === window.localStorage && isSynced(k)) schedulePush(); };
-  Storage.prototype.removeItem = function (k) { origRemove.apply(this, arguments); if (this === window.localStorage && isSynced(k)) schedulePush(); };
 
-  gsCall('getClientState').then(function (payload) {
-    if (!payload) return;
-    var data = JSON.parse(payload);
-    if (!data || !data.state || typeof data.ts !== 'number') return;
-    var localTs = parseInt(localStorage.getItem(SYNC_TS_KEY) || '0', 10);
-    if (data.ts <= localTs) return;
+  /** Bekleyen değişiklikleri sunucuya gönder. Başarısız olursa kuyrukta tutar. */
+  function flushPush() {
+    if (pushing) { schedulePush(); return; }
+    pushing = true;
+    var state = collectState();
+    var keyTs = loadKeyTs();
+    var tombs = loadTombs();
+    var payload = { ts: Date.now(), state: state, keyTs: keyTs, deleted: tombs };
+    gsCall('saveClientState', JSON.stringify(payload))
+      .then(function (res) {
+        pushing = false;
+        retryDelay = 0;
+        // Damga YALNIZCA sunucu onayından sonra ilerler.
+        if (res && typeof res.ts === 'number') origSet.call(localStorage, SYNC_TS_KEY, String(res.ts));
+        // Sunucu birleştirilmiş durumu döndürürse yereli ona göre uzlaştır.
+        if (res && res.state) mergeServerState(res.state, res.keyTs || {}, res.ts || 0);
+        // Sunucu bizim gönderdiğimiz mezar taşlarını işledi → yerel defteri temizle.
+        if (res && res.ok !== false) writeJson(TOMB_KEY, {});
+      })
+      .catch(function (e) {
+        pushing = false;
+        console.warn('[HO-SYNC] push başarısız, kuyrukta:', e && e.message);
+        scheduleRetry();
+      });
+  }
+
+  function scheduleRetry() {
+    if (retryTimer) clearTimeout(retryTimer);
+    retryDelay = retryDelay ? Math.min(retryDelay * 2, 60000) : 5000;
+    retryTimer = setTimeout(flushPush, retryDelay);
+  }
+
+  /**
+   * Sunucu durumunu anahtar bazında yerele uygula.
+   * Yalnızca sunucudaki anahtar YERELDEN DAHA YENİ ise üzerine yazılır; böylece
+   * bu cihazın henüz gönderilmemiş yeni verisi silinmez.
+   */
+  function mergeServerState(serverState, serverKeyTs, serverTs) {
+    var localKeyTs = loadKeyTs();
+    var tombs = loadTombs();
     var changed = false;
-    Object.keys(data.state).filter(isSynced).forEach(function (k) {
-      if (localStorage.getItem(k) !== data.state[k]) { origSet.call(localStorage, k, data.state[k]); changed = true; }
+    Object.keys(serverState).forEach(function (k) {
+      if (!isSynced(k)) return;
+      var sTs = Number(serverKeyTs[k] || serverTs || 0);
+      var lTs = Number(localKeyTs[k] || 0);
+      var tTs = Number(tombs[k] || 0);
+      if (tTs >= sTs) return;              // yerelde daha yeni silinmiş → sunucunun kopyasını alma
+      if (lTs >= sTs) return;              // yerel daha yeni → koru, gönderim sırası gelecek
+      if (localStorage.getItem(k) === serverState[k]) return;
+      origSet.call(localStorage, k, serverState[k]);
+      localKeyTs[k] = sTs;
+      changed = true;
     });
-    origSet.call(localStorage, SYNC_TS_KEY, String(data.ts));
-    if (changed && !sessionStorage.getItem(RELOAD_GUARD)) { sessionStorage.setItem(RELOAD_GUARD, '1'); location.reload(); }
-  }).catch(function (e) { console.warn('[HO-SYNC] pull:', e && e.message); });
+    if (changed) writeJson(KEYTS_KEY, localKeyTs);
+    return changed;
+  }
+
+  /** Açılışta sunucudan çek ve birleştir. */
+  function pullOnce() {
+    return gsCall('getClientState').then(function (payload) {
+      if (!payload) return;
+      var data = typeof payload === 'string' ? JSON.parse(payload) : payload;
+      if (!data || !data.state) return;
+      var changed = mergeServerState(data.state, data.keyTs || {}, Number(data.ts) || 0);
+      origSet.call(localStorage, SYNC_TS_KEY, String(Number(data.ts) || 0));
+      pullDone = true;
+      // Bekleyen yerel değişiklik varsa hemen gönder.
+      if (Object.keys(loadTombs()).length || hasUnsentKeys(data.keyTs || {}, Number(data.ts) || 0)) schedulePush();
+      if (changed && !sessionStorage.getItem(RELOAD_GUARD)) {
+        sessionStorage.setItem(RELOAD_GUARD, '1');
+        location.reload();
+      }
+    }).catch(function (e) {
+      console.warn('[HO-SYNC] pull:', e && e.message);
+      // Çekme başarısızsa damgaya DOKUNMA; bir sonraki denemede yine çekilsin.
+      setTimeout(pullOnce, 15000);
+    });
+  }
+
+  function hasUnsentKeys(serverKeyTs, serverTs) {
+    var kt = loadKeyTs(), k;
+    for (k in kt) {
+      if (!Object.prototype.hasOwnProperty.call(kt, k)) continue;
+      if (Number(kt[k]) > Number(serverKeyTs[k] || serverTs || 0)) return true;
+    }
+    return false;
+  }
+
+  /* ---- localStorage kancaları ---- */
+  Storage.prototype.setItem = function (k, v) {
+    origSet.apply(this, arguments);
+    if (this === window.localStorage && isSynced(k)) { markKey(k, false); schedulePush(); }
+  };
+  Storage.prototype.removeItem = function (k) {
+    origRemove.apply(this, arguments);
+    if (this === window.localStorage && isSynced(k)) { markKey(k, true); schedulePush(); }
+  };
+
+  /* ---- Açılış + yeniden deneme tetikleyicileri ---- */
+  pullOnce();
   setTimeout(function () { try { sessionStorage.removeItem(RELOAD_GUARD); } catch (e) {} }, 8000);
 
-  /* ---- Uygulamanın kullandığı API (eski köprüyle aynı imzalar) ---- */
+  window.addEventListener('online', function () { retryDelay = 0; flushPush(); if (!pullDone) pullOnce(); });
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState !== 'visible') return;
+    if (Object.keys(loadTombs()).length || retryTimer) { retryDelay = 0; flushPush(); }
+  });
+  // Sekme kapanırken bekleyen gönderimi son bir kez dene (tarayıcı izin verirse).
+  window.addEventListener('pagehide', function () {
+    if (!pushTimer && !retryTimer) return;
+    try {
+      var body = JSON.stringify({ fn: 'saveClientState', args: [JSON.stringify({ ts: Date.now(), state: collectState(), keyTs: loadKeyTs(), deleted: loadTombs() })] });
+      navigator.sendBeacon(ENDPOINT, new Blob([body], { type: 'application/json' }));
+    } catch (e) {}
+  });
+
+  /** Uygulamanın elle senkron tetiklemesi için (isteğe bağlı). */
+  window.HO_SYNC = { push: function () { retryDelay = 0; flushPush(); }, pull: pullOnce };
+
+  /* ---- Uygulamanın kullandığı API (imzalar değişmedi) ---- */
   window.HO_GAS = {
     call: gsCall,
     aiGenerate: function (engine, prompt) { return gsCall('aiGenerate', engine, prompt); },
