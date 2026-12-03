@@ -149,6 +149,103 @@
     retryTimer = setTimeout(flushPush, retryDelay);
   }
 
+
+  /* =====================================================================
+   * ÖĞE DÜZEYİNDE BİRLEŞTİRME (liste anahtarları)
+   * ---------------------------------------------------------------------
+   * Anahtar düzeyinde "son yazan kazanır", liste tutan anahtarlarda VERİ SİLER:
+   * 10 görevi olan tarayıcı ile boş tarayıcı aynı sunucuya yazınca, boş olanın
+   * damgası yeniyse 10 görev siliniyordu. Bu anahtarlarda artık iki taraf
+   * KİMLİĞE GÖRE BİRLEŞTİRİLİR; hiçbir öğe karşı tarafta yok diye düşmez.
+   * Aynı kimlik iki tarafta da varsa damgası yeni olan tarafın sürümü alınır.
+   * Silme, kimliği 'ho_gone_ids' mezar taşına yazılarak yayılır.
+   * ===================================================================== */
+  var LIST_KEYS = { 'ho_todo': 1, 'ho_todo_trash': 1, 'ho_crew_files': 1, 'ho_vessel_files': 1, 'ho_added': 1, 'ho_added_reports': 1 };
+  var MAP_OF_LISTS = { 'ho_revisions': 1 };
+  var GONE_KEY = 'ho_gone_ids';          // { kimlik: silinme ms } — senkronlanır
+  var GONE_TTL = 90 * 24 * 3600 * 1000;  // 90 gün sonra mezar taşı düşer
+
+  function parseArr(v) { try { var x = JSON.parse(v); return Array.isArray(x) ? x : null; } catch (e) { return null; } }
+  function parseObj(v) { try { var x = JSON.parse(v); return (x && typeof x === 'object' && !Array.isArray(x)) ? x : null; } catch (e) { return null; } }
+  function idOf(x) { return (x && x.id != null && x.id !== '') ? String(x.id) : null; }
+  function allHaveIds(a) { for (var i = 0; i < a.length; i++) if (!idOf(a[i])) return false; return true; }
+
+  /** İki listeyi kimliğe göre birleştirir. Sıra: önce a'nın sırası, sonra yalnız b'de olanlar. */
+  function unionById(a, b, aWins, gone) {
+    var pick = {}, out = [], seen = {};
+    (b || []).forEach(function (x) { var k = idOf(x); if (k) pick[k] = x; });
+    (a || []).forEach(function (x) { var k = idOf(x); if (k && (aWins || !pick[k])) pick[k] = x; });
+    function push(arr) {
+      (arr || []).forEach(function (x) {
+        var k = idOf(x);
+        if (!k || seen[k]) return;
+        if (gone && gone[k]) return;        // kalıcı silinmiş — diriltme
+        seen[k] = 1; out.push(pick[k]);
+      });
+    }
+    push(a); push(b);
+    return out;
+  }
+
+  /** ho_revisions: { kayıtKimliği: [revizyon...] } — her iki düzeyde de birleşir. */
+  function unionRevisions(a, b, aWins, gone) {
+    var out = {}, keys = {};
+    Object.keys(a || {}).forEach(function (k) { keys[k] = 1; });
+    Object.keys(b || {}).forEach(function (k) { keys[k] = 1; });
+    Object.keys(keys).forEach(function (k) {
+      var la = (a && a[k]) || [], lb = (b && b[k]) || [];
+      if (!Array.isArray(la) || !Array.isArray(lb)) { out[k] = aWins ? (la.length ? la : lb) : (lb.length ? lb : la); return; }
+      if (!allHaveIds(la) || !allHaveIds(lb)) { out[k] = aWins ? la : lb; return; }
+      out[k] = unionById(la, lb, aWins, gone);
+    });
+    return out;
+  }
+
+  /** Birleşmiş değeri JSON olarak döndürür; birleştirilemiyorsa null (çağıran eski yola düşer). */
+  function smartMerge(k, localVal, serverVal, localNewer, gone) {
+    if (MAP_OF_LISTS[k]) {
+      var la = parseObj(localVal) || {}, sa = parseObj(serverVal) || {};
+      if (localVal != null && !parseObj(localVal)) return null;
+      if (serverVal != null && !parseObj(serverVal)) return null;
+      return JSON.stringify(unionRevisions(la, sa, localNewer, gone));
+    }
+    var l = localVal == null ? [] : parseArr(localVal);
+    var sv = serverVal == null ? [] : parseArr(serverVal);
+    if (l === null || sv === null) return null;                 // dizi değil → eski yol
+    if (!allHaveIds(l) || !allHaveIds(sv)) return null;         // kimliksiz öğe → eski yol
+    return JSON.stringify(unionById(l, sv, localNewer, gone));
+  }
+
+  function pruneGone(g) {
+    var cut = Date.now() - GONE_TTL, out = {};
+    Object.keys(g || {}).forEach(function (k) { if (Number(g[k]) > cut) out[k] = g[k]; });
+    return out;
+  }
+  function mergeGone(a, b) {
+    var out = {};
+    [a || {}, b || {}].forEach(function (m) {
+      Object.keys(m).forEach(function (k) { out[k] = Math.max(Number(out[k] || 0), Number(m[k] || 0)); });
+    });
+    return pruneGone(out);
+  }
+
+  /**
+   * Bir görev ho_todo'dan da ho_todo_trash'ten de çıktıysa KALICI silinmiştir
+   * ("Çöpü Boşalt"). Kimliği mezar taşına yazılır ki birleştirme onu geri getirmesin.
+   */
+  function trackGone(k, prevVal, nextVal) {
+    if (k !== 'ho_todo' && k !== 'ho_todo_trash') return;
+    var before = parseArr(prevVal), after = parseArr(nextVal);
+    if (!before || !after) return;
+    var other = k === 'ho_todo' ? 'ho_todo_trash' : 'ho_todo';
+    var still = {};
+    after.forEach(function (x) { var id = idOf(x); if (id) still[id] = 1; });
+    (parseArr(localStorage.getItem(other)) || []).forEach(function (x) { var id = idOf(x); if (id) still[id] = 1; });
+    var gone = parseObj(origGet(GONE_KEY)) || {}, now = Date.now(), dirty = false;
+    before.forEach(function (x) { var id = idOf(x); if (id && !still[id] && !gone[id]) { gone[id] = now; dirty = true; } });
+    if (dirty) { origSet.call(localStorage, GONE_KEY, JSON.stringify(pruneGone(gone))); markKey(GONE_KEY, false); }
+  }
+
   /**
    * Sunucu durumunu anahtar bazında yerele uygula.
    * Yalnızca sunucudaki anahtar YERELDEN DAHA YENİ ise üzerine yazılır; böylece
@@ -157,20 +254,52 @@
   function mergeServerState(serverState, serverKeyTs, serverTs) {
     var localKeyTs = loadKeyTs();
     var tombs = loadTombs();
-    var changed = false;
-    Object.keys(serverState).forEach(function (k) {
-      if (!isSynced(k)) return;
+    var changed = false, needPush = false;
+
+    // Mezar taşları iki taraftan birleşir; silinmiş kimlikler hiçbir listede dirilmez.
+    var gone = mergeGone(parseObj(origGet(GONE_KEY)), parseObj(serverState[GONE_KEY]));
+    var goneStr = JSON.stringify(gone);
+    if (goneStr !== origGet(GONE_KEY)) {
+      origSet.call(localStorage, GONE_KEY, goneStr);
+      localKeyTs[GONE_KEY] = Date.now();
+      if (goneStr !== (serverState[GONE_KEY] || '')) needPush = true;
+    }
+
+    // Sunucudaki anahtarlar + yerelde olup sunucuda olmayan LİSTE anahtarları
+    var keys = {};
+    Object.keys(serverState).forEach(function (k) { if (isSynced(k)) keys[k] = 1; });
+    Object.keys(localKeyTs).forEach(function (k) { if (isSynced(k) && (LIST_KEYS[k] || MAP_OF_LISTS[k])) keys[k] = 1; });
+
+    Object.keys(keys).forEach(function (k) {
+      if (k === GONE_KEY) return;
+      var sVal = Object.prototype.hasOwnProperty.call(serverState, k) ? serverState[k] : null;
+      var lVal = localStorage.getItem(k);
       var sTs = Number(serverKeyTs[k] || serverTs || 0);
       var lTs = Number(localKeyTs[k] || 0);
       var tTs = Number(tombs[k] || 0);
-      if (tTs >= sTs) return;              // yerelde daha yeni silinmiş → sunucunun kopyasını alma
-      if (lTs >= sTs) return;              // yerel daha yeni → koru, gönderim sırası gelecek
-      if (localStorage.getItem(k) === serverState[k]) return;
-      origSet.call(localStorage, k, serverState[k]);
+      if (tTs >= sTs && tTs >= lTs) return;   // yerelde silinmiş, iki taraftan da yeni
+
+      if (LIST_KEYS[k] || MAP_OF_LISTS[k]) {
+        var merged = smartMerge(k, lVal, sVal, lTs >= sTs, gone);
+        if (merged !== null) {
+          if (merged !== lVal) { origSet.call(localStorage, k, merged); changed = true; }
+          if (merged !== sVal) { localKeyTs[k] = Date.now(); needPush = true; }   // birleşim sunucuya da gitsin
+          else { localKeyTs[k] = Math.max(lTs, sTs); }
+          return;
+        }
+        // birleştirilemedi (beklenmeyen biçim) → aşağıdaki eski yola düş
+      }
+
+      if (sVal == null) return;
+      if (lTs >= sTs) return;                 // yerel daha yeni → koru
+      if (lVal === sVal) return;
+      origSet.call(localStorage, k, sVal);
       localKeyTs[k] = sTs;
       changed = true;
     });
-    if (changed) writeJson(KEYTS_KEY, localKeyTs);
+
+    writeJson(KEYTS_KEY, localKeyTs);
+    if (needPush) schedulePush();
     return changed;
   }
 
@@ -189,6 +318,7 @@
       if (!isSynced(k)) continue;
       sv = Object.prototype.hasOwnProperty.call(serverState, k) ? serverState[k] : null;
       lv = localStorage.getItem(k);
+      if (LIST_KEYS[k] || MAP_OF_LISTS[k]) { kt[k] = Number(serverKeyTs[k] || serverTs || 0); continue; } // birleşme halleder
       if (sv === null || sv !== lv) kt[k] = now;                            // yerelde farklı → yerel kazanır
       else kt[k] = Number(serverKeyTs[k] || serverTs || 0);                 // aynı → sunucu damgası
     }
@@ -303,8 +433,12 @@
 
   /* ---- localStorage kancaları ---- */
   Storage.prototype.setItem = function (k, v) {
+    var prev = (this === window.localStorage && isSynced(k)) ? this.getItem(k) : null;
     origSet.apply(this, arguments);
-    if (this === window.localStorage && isSynced(k)) { markKey(k, false); schedulePush(); }
+    if (this === window.localStorage && isSynced(k)) {
+      if (k === 'ho_todo' || k === 'ho_todo_trash') trackGone(k, prev, String(v));
+      markKey(k, false); schedulePush();
+    }
   };
   Storage.prototype.removeItem = function (k) {
     origRemove.apply(this, arguments);
