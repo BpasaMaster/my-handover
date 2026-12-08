@@ -823,6 +823,7 @@
     saveRoutedAttachment: function (userName, categoryName, status, fileName, mimeType, base64) { return gsCall('saveRoutedAttachmentUI', userName, categoryName, status, fileName, mimeType, base64); },
     reRouteAttachment: function (fileId, userName, categoryName, newStatus) { return gsCall('reRouteAttachmentOnStatusUI', fileId, userName, categoryName, newStatus); },
     listCommonNotes: function () { return gsCall('listCommonPendingNotesUI'); },
-    getAttachment: function (fileId) { return gsCall('getAttachmentUI', fileId); }
+    getAttachment: function (fileId) { return gsCall('getAttachmentUI', fileId); },
+    deleteAttachment: function (fileId) { return gsCall('deleteAttachmentUI', fileId); }
   };
 })();
