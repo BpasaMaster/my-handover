@@ -787,6 +787,9 @@
     call: gsCall,
     aiGenerate: function (engine, prompt) { return gsCall('aiGenerate', engine, prompt); },
     generateFinalReport: function (engine, userName, userPrompt, format, catNames) { return gsCall('generateFinalReportUI', engine, userName, userPrompt || '', format || 'docx', catNames || null); },
+    // GAS-T13: arka plan rapor işi (Vercel 300 sn sınırına takılmaz)
+    startFinalReport: function (engine, userName, userPrompt, format, catNames) { return gsCall('startFinalReportUI', engine, userName, userPrompt || '', format || 'docx', catNames || null); },
+    getReportJob: function (jobId) { return gsCall('getFinalReportJobUI', jobId); },
     listReports: function (userName) { return gsCall('listReportsUI', userName); },
     refreshReports: function (engines, userName) { return gsCall('refreshSelectedReportsUI', engines, userName); },
     deleteReports: function (fileIds) { return gsCall('deleteReportsUI', fileIds); },
