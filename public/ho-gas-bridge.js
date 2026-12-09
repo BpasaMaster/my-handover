@@ -790,6 +790,8 @@
     // GAS-T13: arka plan rapor işi (Vercel 300 sn sınırına takılmaz)
     startFinalReport: function (engine, userName, userPrompt, format, catNames) { return gsCall('startFinalReportUI', engine, userName, userPrompt || '', format || 'docx', catNames || null); },
     getReportJob: function (jobId) { return gsCall('getFinalReportJobUI', jobId); },
+    // T18: görev revizyonları sunucu yedeği (GorevRevizyonlari sekmesi)
+    syncTodoRevisions: function (list) { return gsCall('syncTodoRevisionsUI', list || []); },
     listReports: function (userName) { return gsCall('listReportsUI', userName); },
     refreshReports: function (engines, userName) { return gsCall('refreshSelectedReportsUI', engines, userName); },
     deleteReports: function (fileIds) { return gsCall('deleteReportsUI', fileIds); },
