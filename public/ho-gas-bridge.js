@@ -265,7 +265,9 @@
       var c = {};
       Object.keys(x).forEach(function (kk) { c[kk] = x[kk]; });
       if (old && bare(old) === bare(x)) {
-        c._ut = (x._ut != null) ? x._ut : (old._ut != null ? old._ut : now);   // icerik ayni → damga korunur
+        // T40: ekran listesi damgalari bilmez (eski _ut tasir); buyuk olan korunur. Eskiden ikinci
+        // yazma yeni damgayi geri aliyor, copten geri alinan gorev sunucuda yeniden cope donuyordu.
+        c._ut = (x._ut == null && old._ut == null) ? now : Math.max(Number(x._ut || 0), Number(old._ut || 0));   // icerik ayni → damga korunur
       } else {
         c._ut = now;                                                           // yeni veya degismis
       }
@@ -354,6 +356,7 @@
     var changed = false;
     if (applyTodoValue('ho_todo', JSON.stringify(outTodos))) changed = true;
     if (applyTodoValue('ho_todo_trash', JSON.stringify(outTrash))) changed = true;
+    if (changed && notifyTodos()) changed = false;   // T40: ekran yerinde tazelendi → sayfa yenilemesi gerekmez
 
     // Birlesim sunucudakinden farkliysa sunucu da uzlassin.
     if (JSON.stringify(outTodos) !== JSON.stringify(sTodos) ||
@@ -366,6 +369,61 @@
     if (todoPushPending) return;
     todoPushPending = true;
     setTimeout(function () { todoPushPending = false; pushTodos(); }, 1200);
+  }
+
+  /** T40: kopru gorev listesini degistirdi → uygulama ekrandaki listeyi depodan tazeler (sayfa yenilenmeden).
+   *  Aksi halde ekran eski listeyi tutar ve sonraki yazma, baska yerde silinmis gorevi geri getirir. */
+  function notifyTodos() {
+    try { return typeof window.__HO_TODO_REFRESH === 'function' && window.__HO_TODO_REFRESH() === true; } catch (e) { return false; }
+  }
+
+  /** Gorev basina durum imzasi: hangi listede + icerik + damga (sira haric). */
+  function todoSigs(todos, trash) {
+    var m = {};
+    function put(arr, inTrash) {
+      arr.forEach(function (x) {
+        var id = idOf(x); if (!id) return;
+        var c = {}; Object.keys(x).forEach(function (kk) { if (kk !== '_so') c[kk] = x[kk]; });
+        m[id] = (inTrash ? 'C' : 'A') + JSON.stringify(c);
+      });
+    }
+    put(todos, false); put(trash, true);
+    return m;
+  }
+
+  /**
+   * T40 — KOK NEDEN: gonderim yaniti yerel listeyi OLDUGU GIBI eziyordu. Istek yoldayken silinen,
+   * eklenen, duzenlenen ya da geri alinan gorev yanittaki eski hale donuyor ve "bekleyen yazma"
+   * isareti de temizlendigi icin degisiklik sunucuya hic gitmiyordu.
+   * Artik gonderildigi andan beri DEGISEN gorevlerde yerel hal korunur ve yeniden gonderilir;
+   * degismeyenlerde eskisi gibi sunucu yaniti gecerlidir. Kalici silinenler (mezar tasi) geri gelmez.
+   */
+  function applyPushResult(res, sentTodos, sentTrash) {
+    var srvTodos = Array.isArray(res.todos) ? res.todos : [], srvTrash = Array.isArray(res.trash) ? res.trash : [];
+    var curTodos = parseArr(localStorage.getItem('ho_todo')) || [], curTrash = parseArr(localStorage.getItem('ho_todo_trash')) || [];
+    var gone = parseObj(origGet(GONE_KEY)) || {};
+    var was = todoSigs(sentTodos, sentTrash), now = todoSigs(curTodos, curTrash), touched = {}, n = 0;
+    Object.keys(now).forEach(function (id) { if (now[id] !== was[id] && !gone[id]) { touched[id] = 1; n++; } });
+    function fromServer(arr) { return arr.filter(function (x) { var id = idOf(x); return !id || (!touched[id] && !gone[id]); }); }
+    function place(srv, cur) {
+      if (!n) return srv;
+      // Sira: yerelde duran her gorev yerel sirasinda; yalniz sunucuda olanlar kendi sirasinda.
+      var pos = {}; cur.forEach(function (x, i) { var id = idOf(x); if (id) pos[id] = i; });
+      return srv.concat(cur.filter(function (x) { return touched[idOf(x)]; }))
+        .map(function (x, i) { var p = pos[idOf(x)]; return { x: x, s: p != null ? p : Number(x._so || 0), i: i }; })
+        .sort(function (q, w) { return (q.s - w.s) || (q.i - w.i); })
+        .map(function (w) { return w.x; });
+    }
+    var outTodos = place(fromServer(srvTodos), curTodos), outTrash = place(fromServer(srvTrash), curTrash);
+    // Yanit eski: kalici silme istek yoldayken bildirildiyse sunucuda satir hala duruyordur.
+    var goneOnSrv = srvTodos.concat(srvTrash).some(function (x) { return gone[idOf(x)]; });
+    var ch = false;
+    if (applyTodoValue('ho_todo', JSON.stringify(keepUnidentified('ho_todo', outTodos)))) ch = true;
+    if (applyTodoValue('ho_todo_trash', JSON.stringify(keepUnidentified('ho_todo_trash', outTrash)))) ch = true;
+    if (n) { var kt = loadKeyTs(), t = Date.now(); kt['ho_todo'] = t; kt['ho_todo_trash'] = t; writeJson(KEYTS_KEY, kt); }
+    if (n || goneOnSrv) scheduleTodoPush();
+    if (ch) notifyTodos();
+    return ch;
   }
 
   /** Yerel gorevleri Sheet'e gonder; donen birlesmis kumeyi yerele uygula. */
@@ -381,10 +439,7 @@
         if (!res || res.ok === false) return false;
         // Sunucu kabul etti → bekleyen yazma damgalarini temizle (sonsuz gonderim olmasin).
         var kt0 = loadKeyTs(); kt0['ho_todo'] = 0; kt0['ho_todo_trash'] = 0; writeJson(KEYTS_KEY, kt0);
-        var ch = false;
-        if (applyTodoValue('ho_todo', JSON.stringify(keepUnidentified('ho_todo', res.todos || [])))) ch = true;
-        if (applyTodoValue('ho_todo_trash', JSON.stringify(keepUnidentified('ho_todo_trash', res.trash || [])))) ch = true;
-        return ch;
+        return applyPushResult(res, todos, trash);
       })
       .catch(function (e) {
         pushingTodos = false;
@@ -494,7 +549,7 @@
   function mergeServerState(serverState, serverKeyTs, serverTs) {
     var localKeyTs = loadKeyTs();
     var tombs = loadTombs();
-    var changed = false, needPush = false;
+    var changed = false, needPush = false, revChanged = false;
 
     // Mezar taşları iki taraftan birleşir; silinmiş kimlikler hiçbir listede dirilmez.
     // Temizlik mezar tasi hala gonderilmemisse sunucudaki ESKI kopyayi geri alma;
@@ -526,7 +581,7 @@
       if (LIST_KEYS[k] || MAP_OF_LISTS[k]) {
         var merged = smartMerge(k, lVal, sVal, lTs >= sTs, gone);
         if (merged !== null) {
-          if (merged !== lVal) { origSet.call(localStorage, k, merged); changed = true; }
+          if (merged !== lVal) { origSet.call(localStorage, k, merged); changed = true; if (k === 'ho_revisions') revChanged = true; }
           if (merged !== sVal) { localKeyTs[k] = Date.now(); needPush = true; }   // birleşim sunucuya da gitsin
           else { localKeyTs[k] = Math.max(lTs, sTs); }
           return;
@@ -543,6 +598,9 @@
     });
 
     writeJson(KEYTS_KEY, localKeyTs);
+    // T40: birlesen notlar ekrana da islenir. Ekran eski listeyi tutunca, ayni anda biten kayit esitlemesi
+    // eski listeyi geri yaziyor ve baska cihazda eklenen gorev notu sunucudan da siliniyordu.
+    if (revChanged) notifyTodos();
     if (needPush) schedulePush();
     return changed;
   }
@@ -708,7 +766,9 @@
     }).catch(function (e) {
       console.warn('[HO-SYNC] pull:', e && e.message);
       // Çekme başarısızsa damgaya DOKUNMA; bir sonraki denemede yine çekilsin.
-      setTimeout(pullOnce, 15000);
+      // T40: duzenli cekmenin tekrari "acilis cekmesi" sayiliyor, kullanici yazarken sayfayi ANINDA yeniliyordu.
+      // Acilis cekmesi eskisi gibi basarana kadar denenir; duzenli cekme yalniz senkron aciksa ve guvenli anda uygulanir.
+      setTimeout(function () { if (!auto) pullOnce(); else if (syncPrefs().enabled) pullOnce(true); }, 15000);
     });
   }
 
@@ -755,6 +815,7 @@
     if (document.visibilityState !== 'visible') return;
     lastTouch = Date.now();
     if (Object.keys(loadTombs()).length || retryTimer) { retryDelay = 0; flushPush(); }
+    if (!syncPrefs().enabled) return;                                // T40: otomatik senkron kapalı → çekme ve yenileme YOK
     pullOnce(true);                                                  // sekmeye dönünce hemen tazele
     if (typeof window.__HO_REFRESH === 'function') { try { window.__HO_REFRESH(); } catch (e) {} }
     scheduleAuto();
