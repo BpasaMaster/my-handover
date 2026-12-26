@@ -36,7 +36,7 @@
     return s.toLocaleLowerCase('tr-TR').replace(/[çğıöşüâîû]/g, function (c) { return KATLA[c]; })
       .replace(/(\d)[.\/-](?=\d)/g, '$1').replace(/[^a-z0-9]+/g, ' ').trim();
   }
-  // Referans kodu: ANTBBHP202615790, SRV-26-151, DS-810 …
+  // Referans kodu: ANTBBHP202600001, SRV-00-001, DS-000 …
   function kodlar(s) {
     var o = {}, n = 0;
     (s.toUpperCase().match(/(?:^|[^A-Z0-9ÇĞİÖŞÜ])[A-ZÇĞİÖŞÜ]{2,}(?:\d{3,}|[-_\/]\d{2,}(?:[-_\/]\d{2,})+|[-_\/]\d{3,})(?![A-Z0-9])/g) || [])
